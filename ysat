@@ -1,0 +1,427 @@
+#!/bin/bash
+# ysat - Block Slack traffic except for configurable windows
+
+set -e
+
+CONFIG_DIR="$HOME/.ysat"
+CONFIG_FILE="$CONFIG_DIR/config"
+STATE_FILE="$CONFIG_DIR/state"
+HOSTS_FILE="/etc/hosts"
+LAUNCH_AGENTS_DIR="$HOME/Library/LaunchAgents"
+INSTALL_PATH="/usr/local/bin/ysat"
+
+SLACK_DOMAINS=(
+    "slack.com"
+    "app.slack.com"
+    "api.slack.com"
+    "edgeapi.slack.com"
+    "wss-primary.slack.com"
+    "wss-backup.slack.com"
+    "files.slack.com"
+    "avatars.slack-edge.com"
+    "a]].slack-edge.com"
+    "slack-edge.com"
+    "slack-imgs.com"
+    "slack-files.com"
+    "slackb.com"
+)
+
+MARKER_START="# ysat-block-start"
+MARKER_END="# ysat-block-end"
+
+# --- Helper Functions ---
+
+notify() {
+    osascript -e "display notification \"$1\" with title \"ysat\""
+}
+
+ensure_config_dir() {
+    if [[ ! -d "$CONFIG_DIR" ]]; then
+        mkdir -p "$CONFIG_DIR"
+    fi
+}
+
+load_config() {
+    ensure_config_dir
+    if [[ -f "$CONFIG_FILE" ]]; then
+        source "$CONFIG_FILE"
+    else
+        BLOCK_MINUTE=0
+        UNBLOCK_MINUTE=50
+        save_config
+    fi
+}
+
+save_config() {
+    ensure_config_dir
+    cat > "$CONFIG_FILE" << EOF
+BLOCK_MINUTE=$BLOCK_MINUTE
+UNBLOCK_MINUTE=$UNBLOCK_MINUTE
+EOF
+}
+
+get_state() {
+    if [[ -f "$STATE_FILE" ]]; then
+        cat "$STATE_FILE"
+    else
+        echo "disabled"
+    fi
+}
+
+set_state() {
+    ensure_config_dir
+    echo "$1" > "$STATE_FILE"
+}
+
+is_paused() {
+    local state
+    state=$(get_state)
+    if [[ "$state" == paused:* ]]; then
+        local pause_until="${state#paused:}"
+        local now
+        now=$(date +%s)
+        if [[ "$now" -lt "$pause_until" ]]; then
+            return 0
+        else
+            set_state "enabled"
+            return 1
+        fi
+    fi
+    return 1
+}
+
+flush_dns() {
+    sudo dscacheutil -flushcache
+    sudo killall -HUP mDNSResponder 2>/dev/null || true
+}
+
+generate_hosts_block() {
+    echo "$MARKER_START"
+    for domain in "${SLACK_DOMAINS[@]}"; do
+        echo "127.0.0.1 $domain"
+        echo "127.0.0.1 www.$domain"
+    done
+    echo "$MARKER_END"
+}
+
+is_blocked() {
+    grep -q "$MARKER_START" "$HOSTS_FILE" 2>/dev/null
+}
+
+# --- Commands ---
+
+cmd_block() {
+    local state
+    state=$(get_state)
+
+    if [[ "$state" == "disabled" ]]; then
+        return 0
+    fi
+
+    if is_paused; then
+        return 0
+    fi
+
+    if is_blocked; then
+        return 0
+    fi
+
+    load_config
+    local block_content
+    block_content=$(generate_hosts_block)
+
+    echo "$block_content" | sudo tee -a "$HOSTS_FILE" > /dev/null
+    flush_dns
+
+    notify "Slack blocked until :$UNBLOCK_MINUTE"
+}
+
+cmd_unblock() {
+    local state
+    state=$(get_state)
+
+    if [[ "$state" == "disabled" ]]; then
+        return 0
+    fi
+
+    if ! is_blocked; then
+        return 0
+    fi
+
+    sudo sed -i '' "/$MARKER_START/,/$MARKER_END/d" "$HOSTS_FILE"
+    flush_dns
+
+    load_config
+    local window=$((60 - UNBLOCK_MINUTE + BLOCK_MINUTE))
+    if [[ "$window" -lt 0 ]]; then
+        window=$((window + 60))
+    fi
+    notify "Slack available for $window minutes"
+}
+
+cmd_status() {
+    load_config
+    local state
+    state=$(get_state)
+
+    echo "ysat status"
+    echo "==========="
+
+    if [[ "$state" == "disabled" ]]; then
+        echo "State: disabled"
+    elif [[ "$state" == paused:* ]]; then
+        local pause_until="${state#paused:}"
+        local now
+        now=$(date +%s)
+        if [[ "$now" -lt "$pause_until" ]]; then
+            local remaining=$(( (pause_until - now) / 60 ))
+            echo "State: paused ($remaining min remaining)"
+        else
+            echo "State: enabled"
+        fi
+    else
+        echo "State: enabled"
+    fi
+
+    if is_blocked; then
+        echo "Slack: BLOCKED"
+    else
+        echo "Slack: available"
+    fi
+
+    echo ""
+    echo "Schedule: block at :$(printf '%02d' $BLOCK_MINUTE), unblock at :$(printf '%02d' $UNBLOCK_MINUTE)"
+}
+
+cmd_config() {
+    if [[ "$1" == "set-schedule" ]]; then
+        if [[ -z "$2" || -z "$3" ]]; then
+            echo "Usage: ysat config set-schedule BLOCK_MINUTE UNBLOCK_MINUTE"
+            echo "Example: ysat config set-schedule 0 50"
+            exit 1
+        fi
+        BLOCK_MINUTE="$2"
+        UNBLOCK_MINUTE="$3"
+        save_config
+
+        # Regenerate and reload launchd plists
+        generate_plist "block" "$BLOCK_MINUTE"
+        generate_plist "unblock" "$UNBLOCK_MINUTE"
+        reload_launchd
+
+        echo "Schedule updated: block at :$(printf '%02d' $BLOCK_MINUTE), unblock at :$(printf '%02d' $UNBLOCK_MINUTE)"
+    else
+        load_config
+        echo "BLOCK_MINUTE=$BLOCK_MINUTE"
+        echo "UNBLOCK_MINUTE=$UNBLOCK_MINUTE"
+    fi
+}
+
+cmd_start() {
+    set_state "enabled"
+    reload_launchd
+    echo "ysat enabled"
+
+    # Apply current state based on time
+    local current_minute
+    current_minute=$(date +%M | sed 's/^0//')
+    load_config
+
+    if [[ "$current_minute" -ge "$BLOCK_MINUTE" && "$current_minute" -lt "$UNBLOCK_MINUTE" ]]; then
+        cmd_block
+    else
+        cmd_unblock
+    fi
+}
+
+cmd_stop() {
+    set_state "disabled"
+
+    # Unblock if currently blocked
+    if is_blocked; then
+        sudo sed -i '' "/$MARKER_START/,/$MARKER_END/d" "$HOSTS_FILE"
+        flush_dns
+    fi
+
+    echo "ysat disabled (Slack unblocked)"
+}
+
+cmd_pause() {
+    local minutes="${1:-60}"
+    local pause_until
+    pause_until=$(( $(date +%s) + minutes * 60 ))
+    set_state "paused:$pause_until"
+
+    # Unblock immediately
+    if is_blocked; then
+        sudo sed -i '' "/$MARKER_START/,/$MARKER_END/d" "$HOSTS_FILE"
+        flush_dns
+    fi
+
+    notify "Slack unblocked for $minutes minutes"
+    echo "ysat paused for $minutes minutes"
+}
+
+generate_plist() {
+    local action="$1"
+    local minute="$2"
+    local plist_path="$LAUNCH_AGENTS_DIR/com.ysat.$action.plist"
+
+    cat > "$plist_path" << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ysat.$action</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$INSTALL_PATH</string>
+        <string>$action</string>
+    </array>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Minute</key>
+        <integer>$minute</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>$CONFIG_DIR/$action.log</string>
+    <key>StandardErrorPath</key>
+    <string>$CONFIG_DIR/$action.err</string>
+</dict>
+</plist>
+EOF
+}
+
+reload_launchd() {
+    launchctl unload "$LAUNCH_AGENTS_DIR/com.ysat.block.plist" 2>/dev/null || true
+    launchctl unload "$LAUNCH_AGENTS_DIR/com.ysat.unblock.plist" 2>/dev/null || true
+    launchctl load "$LAUNCH_AGENTS_DIR/com.ysat.block.plist"
+    launchctl load "$LAUNCH_AGENTS_DIR/com.ysat.unblock.plist"
+}
+
+cmd_install() {
+    echo "Installing ysat..."
+
+    # Create config directory
+    ensure_config_dir
+    load_config
+    save_config
+
+    # Copy script to /usr/local/bin
+    local script_path
+    script_path="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+    sudo cp "$script_path" "$INSTALL_PATH"
+    sudo chmod +x "$INSTALL_PATH"
+    echo "  Installed script to $INSTALL_PATH"
+
+    # Create LaunchAgents directory if needed
+    mkdir -p "$LAUNCH_AGENTS_DIR"
+
+    # Generate and load plists
+    generate_plist "block" "$BLOCK_MINUTE"
+    generate_plist "unblock" "$UNBLOCK_MINUTE"
+    echo "  Created launchd plists"
+
+    reload_launchd
+    echo "  Loaded launchd jobs"
+
+    # Set initial state
+    set_state "enabled"
+
+    echo ""
+    echo "Installation complete!"
+    echo ""
+    echo "For passwordless operation, add this to /etc/sudoers.d/ysat:"
+    echo "  $USER ALL=(ALL) NOPASSWD: $INSTALL_PATH"
+    echo "  $USER ALL=(ALL) NOPASSWD: /usr/sbin/dscacheutil"
+    echo "  $USER ALL=(ALL) NOPASSWD: /usr/bin/killall -HUP mDNSResponder"
+    echo "  $USER ALL=(ALL) NOPASSWD: /usr/bin/tee -a $HOSTS_FILE"
+    echo "  $USER ALL=(ALL) NOPASSWD: /usr/bin/sed -i *"
+    echo ""
+    echo "Run 'ysat status' to check the current state."
+}
+
+cmd_uninstall() {
+    echo "Uninstalling ysat..."
+
+    # Unload launchd jobs
+    launchctl unload "$LAUNCH_AGENTS_DIR/com.ysat.block.plist" 2>/dev/null || true
+    launchctl unload "$LAUNCH_AGENTS_DIR/com.ysat.unblock.plist" 2>/dev/null || true
+    rm -f "$LAUNCH_AGENTS_DIR/com.ysat.block.plist"
+    rm -f "$LAUNCH_AGENTS_DIR/com.ysat.unblock.plist"
+    echo "  Removed launchd jobs"
+
+    # Unblock if blocked
+    if is_blocked; then
+        sudo sed -i '' "/$MARKER_START/,/$MARKER_END/d" "$HOSTS_FILE"
+        flush_dns
+        echo "  Unblocked Slack"
+    fi
+
+    # Remove installed script
+    if [[ -f "$INSTALL_PATH" ]]; then
+        sudo rm "$INSTALL_PATH"
+        echo "  Removed $INSTALL_PATH"
+    fi
+
+    # Optionally remove config
+    read -p "Remove config directory ($CONFIG_DIR)? [y/N] " -n 1 -r
+    echo
+    if [[ $REPLY =~ ^[Yy]$ ]]; then
+        rm -rf "$CONFIG_DIR"
+        echo "  Removed config directory"
+    fi
+
+    echo ""
+    echo "Uninstallation complete!"
+}
+
+cmd_help() {
+    cat << EOF
+ysat - Block Slack traffic except for configurable windows
+
+Usage: ysat <command> [args]
+
+Commands:
+  install               Set up launchd jobs and install script
+  uninstall             Remove launchd jobs and script
+  start                 Enable automatic blocking schedule
+  stop                  Disable blocking (unblocks Slack)
+  pause [minutes]       Pause blocking for N minutes (default: 60)
+  status                Show current state and schedule
+  config                Show current configuration
+  config set-schedule BLOCK_MIN UNBLOCK_MIN
+                        Set schedule (e.g., 'ysat config set-schedule 0 50')
+  block                 Manually block Slack (internal)
+  unblock               Manually unblock Slack (internal)
+  help                  Show this help message
+
+Examples:
+  ysat install          # Install and start ysat
+  ysat status           # Check if Slack is blocked
+  ysat pause 30         # Unblock Slack for 30 minutes
+  ysat config set-schedule 0 50   # Block at :00, unblock at :50
+EOF
+}
+
+# --- Main ---
+
+case "${1:-}" in
+    install)    cmd_install ;;
+    uninstall)  cmd_uninstall ;;
+    start)      cmd_start ;;
+    stop)       cmd_stop ;;
+    pause)      cmd_pause "$2" ;;
+    status)     cmd_status ;;
+    config)     cmd_config "$2" "$3" "$4" ;;
+    block)      cmd_block ;;
+    unblock)    cmd_unblock ;;
+    help|--help|-h|"")
+                cmd_help ;;
+    *)
+        echo "Unknown command: $1"
+        echo "Run 'ysat help' for usage."
+        exit 1
+        ;;
+esac
